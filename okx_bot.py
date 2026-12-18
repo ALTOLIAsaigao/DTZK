@@ -51,7 +51,8 @@ class OKXClient:
         self.pos_mode = "net_mode"            # 登录初始化时更新
         self.tz = _get_tz(timezone)
         self.proxy = proxy or ""              # 显式代理地址；空=沿用系统/环境代理
-        self.notifier = Notifier(notify_cfg or {})
+        self.notifier = Notifier(notify_cfg or {}, proxy=self.proxy)
+        self._setup_done = False              # setup_account 是否已完成（网络失败时会补做）
 
         # 国内网络访问 OKX 必须走代理（OKX 不服务大陆 IP）。
         # proxy 为空时 SDK 的 httpx 会沿用 HTTP_PROXY/HTTPS_PROXY 环境变量。
@@ -137,8 +138,11 @@ class OKXClient:
         def _do():
             res = self.public.get_instruments("SWAP", instId=inst_id)
             if res.get("code") != "0":
-                raise RuntimeError(f"get_instruments失败 code={res.get('code')} resp={str(res)[:120]}")
-            return res["data"][0]
+                raise ValueError(f"get_instruments失败 code={res.get('code')} resp={str(res)[:120]}")
+            data = res.get("data") or []
+            if not data:
+                raise ValueError(f"合约 {inst_id} 不存在或已下线")
+            return data[0]
         return self._retry(_do)
 
     def get_mark_price(self, inst_id):
@@ -208,25 +212,40 @@ class OKXClient:
     # ---------------------------------------------------------------- 初始化
 
     def setup_account(self, cfg):
-        """设置持仓模式（优先单向）+ 杠杆。"""
+        """设置持仓模式（优先单向）+ 杠杆。
+
+        网络/代理异常只记日志不抛出：后续 run_loop 会持续重试等待网络恢复，
+        避免开机自启时网络尚未就绪导致进程直接崩溃退出。
+        """
+        self._setup_done = False
         inst_id = cfg["contract"]["inst_id"]
-        mode = self.get_pos_mode()
-        if mode != "net_mode":
-            res = self.account.set_position_mode("net_mode")
-            if res.get("code") == "0":
-                mode = "net_mode"
-                logger.info("已切换为单向持仓模式")
-            else:
-                logger.warning("切换单向持仓失败(%s)，按当前模式适配 posSide", res.get("msg"))
-                mode = self.get_pos_mode()
-        self.pos_mode = mode
+        try:
+            mode = self.get_pos_mode()
+            if mode != "net_mode":
+                res = self._retry(lambda: self.account.set_position_mode("net_mode"))
+                if res.get("code") == "0":
+                    mode = "net_mode"
+                    logger.info("已切换为单向持仓模式")
+                else:
+                    logger.warning("切换单向持仓失败(%s)，按当前模式适配 posSide", res.get("msg"))
+                    mode = self.get_pos_mode()
+            self.pos_mode = mode
+        except Exception as e:
+            logger.warning("初始化持仓模式失败（网络/代理可能未就绪，稍后由主循环重试）: %s",
+                           self._safe_msg(e))
 
         lever = cfg["contract"]["leverage"]
         mgn = cfg["contract"]["mgn_mode"]
-        ps = "net" if mode == "net_mode" else "short"
-        res = self.account.set_leverage(lever, mgn, instId=inst_id, posSide=ps)
+        ps = "net" if self.pos_mode == "net_mode" else "short"
+        try:
+            res = self._retry(lambda: self.account.set_leverage(lever, mgn, instId=inst_id, posSide=ps))
+        except Exception as e:
+            logger.warning("设置杠杆失败（网络/代理可能未就绪，稍后由主循环重试）: %s",
+                           self._safe_msg(e))
+            return
         if res.get("code") != "0":
             logger.warning("设置杠杆失败: %s（可忽略，继续执行）", res.get("msg"))
+        self._setup_done = True
 
     # ---------------------------------------------------------------- 合约执行（文档 1~7）
 
@@ -602,14 +621,28 @@ class OKXClient:
         last_monitor = datetime.now(self.tz) - timedelta(seconds=monitor_interval)
         error_start = None        # 网络波动开始时间；None 表示当前网络正常
 
-        # 启动时校验合约有效（避免 instId 拼错白跑）
-        try:
-            inst = self.get_instrument(inst_id)
-            logger.info("合约校验通过: %s 面值=%s 最小下单=%s 张",
-                        inst_id, inst.get("ctVal"), inst.get("minSz"))
-        except Exception as e:
-            logger.error("合约 %s 校验失败（请检查是否正确，如 BTC-USDT-SWAP）: %s", inst_id, e)
-            return
+        # 启动时校验合约有效（避免 instId 拼错白跑）。
+        # 网络/代理未就绪（开机自启常见）不退出，按 interval 持续重试；
+        # 合约本身无效（API 正常返回但参数不对）才直接退出。
+        while True:
+            try:
+                inst = self.get_instrument(inst_id)
+                logger.info("合约校验通过: %s 面值=%s 最小下单=%s 张",
+                            inst_id, inst.get("ctVal"), inst.get("minSz"))
+                break
+            except ValueError as e:
+                logger.error("合约 %s 校验失败（请检查是否正确，如 BTC-USDT-SWAP）: %s", inst_id, e)
+                return
+            except Exception as e:
+                if error_start is None:
+                    error_start = datetime.now(self.tz)  # 记录启动时网络波动的起点
+                logger.warning("启动连接 OKX 失败（网络/代理可能未就绪），%s 秒后重试: %s",
+                               interval, self._safe_msg(e))
+                time.sleep(interval)
+
+        # 启动时网络不通会导致 setup_account 没做完（持仓模式/杠杆），此时补做
+        if not getattr(self, "_setup_done", True):
+            self.setup_account(cfg)
 
         tracker.start_session(inst_id, cfg["contract"]["side"])
         logger.info("开始定投做空执行循环（时区=%s），合约=%s，每日时间点=%s，检测间隔=%ss",
@@ -628,6 +661,8 @@ class OKXClient:
                             ok = False
                         if ok:
                             recover_ts = datetime.now(self.tz)
+                            if not getattr(self, "_setup_done", True):
+                                self.setup_account(cfg)
                             missed = self._missed_by_network(error_start, recover_ts, cfg, done)
                             if missed:
                                 self.notify("定投错过",

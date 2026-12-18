@@ -8,9 +8,9 @@ import json
 import os
 from datetime import datetime
 
-from config import BASE_DIR
+from config import DATA_DIR
 
-STATS_PATH = os.path.join(BASE_DIR, "stats.json")
+STATS_PATH = os.path.join(DATA_DIR, "stats.json")
 
 
 class StatsTracker:

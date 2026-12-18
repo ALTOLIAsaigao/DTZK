@@ -57,6 +57,10 @@ check("无 times 键不崩溃", True)
 # 不干扰真实配置，用临时文件测 _merge 和 _normalize_times 的逻辑
 cfg = DEFAULT_CONFIG.copy()
 check("默认配置含 monitor_interval_sec", cfg["runtime"].get("monitor_interval_sec") == 60)
+check("默认配置含新增通知字段", all(k in DEFAULT_CONFIG["notify"] for k in (
+    "wecom_webhook", "dingtalk_webhook", "dingtalk_secret",
+    "feishu_webhook", "feishu_secret", "smtp_host", "smtp_port",
+    "smtp_user", "smtp_password", "mail_to")))
 check("默认配置有 api/contract/time/pause/runtime 五个顶级键",
       set(cfg.keys()) >= {"api", "contract", "time", "pause", "runtime"})
 
@@ -257,6 +261,74 @@ net_e4 = datetime(2026, 8, 8, 0, 10, 0, tzinfo=dummy.tz)
 net_m4 = dummy._missed_by_network(net_s4, net_e4, cfg_net, set())
 check("_missed_by_network 跨午夜 00:05", net_m4 == ["2026-08-08 00:05"], f"got {net_m4}")
 
+# --- 启动容错：开机自启时网络/代理未就绪不崩溃退出 ---
+import okx_bot as _ob
+_orig_sleep = _ob.time.sleep
+_orig_start = _ob.tracker.start_session
+_orig_end = _ob.tracker.end_session
+_ob.time.sleep = lambda s: None
+_ob.tracker.start_session = lambda *a, **k: None
+_ob.tracker.end_session = lambda *a, **k: None
+try:
+    class _NetFailAccount:
+        def get_account_config(self):
+            raise ConnectionError("proxy refused")
+        def set_position_mode(self, *a, **k):
+            raise ConnectionError("proxy refused")
+        def set_leverage(self, *a, **k):
+            raise ConnectionError("proxy refused")
+
+    nc = object.__new__(OKXClient)
+    nc.tz = dummy.tz
+    nc.pos_mode = "net_mode"
+    nc.account = _NetFailAccount()
+    nc.rebuild = lambda: None
+    _raised = False
+    try:
+        nc.setup_account({"contract": {
+            "inst_id": "XAU-USDT-SWAP", "leverage": "50", "mgn_mode": "isolated"}})
+    except Exception:
+        _raised = True
+    check("setup_account 网络异常不抛出", not _raised)
+
+    cfg_loop = {
+        "runtime": {"interval_sec": "5", "monitor_interval_sec": "60"},
+        "contract": {"inst_id": "XAU-USDT-SWAP", "side": "sell"},
+        "time": {"start_date": "2026-01-01", "end_date": "2020-01-01",
+                 "date_type": "everyday", "times": ["10:00"]},
+        "pause": {"safety_margin_pct": 0.0, "target_px": None},
+    }
+
+    sc = object.__new__(OKXClient)
+    sc.tz = dummy.tz
+    calls = []
+    def _flaky_instrument(inst_id):
+        calls.append(inst_id)
+        if len(calls) == 1:
+            raise ConnectionError("proxy refused")
+        return {"ctVal": "0.001", "minSz": "1"}
+    sc.get_instrument = _flaky_instrument
+    sc.test_connection = lambda: (True, {})
+    sc.notify = lambda *a, **k: None
+    sc.run_loop(cfg_loop)
+    check("run_loop 启动网络失败重试后继续", len(calls) == 2, f"got {len(calls)}")
+
+    sc2 = object.__new__(OKXClient)
+    sc2.tz = dummy.tz
+    calls2 = []
+    def _bad_instrument(inst_id):
+        calls2.append(inst_id)
+        raise ValueError("合约 NOT-EXIST 不存在或已下线")
+    sc2.get_instrument = _bad_instrument
+    sc2.test_connection = lambda: (True, {})
+    sc2.notify = lambda *a, **k: None
+    sc2.run_loop(cfg_loop)
+    check("run_loop 合约无效直接退出不重试", len(calls2) == 1, f"got {len(calls2)}")
+finally:
+    _ob.time.sleep = _orig_sleep
+    _ob.tracker.start_session = _orig_start
+    _ob.tracker.end_session = _orig_end
+
 # --- _fmt_sz ---
 check("_fmt_sz 整数", OKXClient._fmt_sz(1.0) == "1")
 check("_fmt_sz 小数", OKXClient._fmt_sz(1.5) == "1.5")
@@ -338,11 +410,70 @@ ok, msg = n2.test()
 check("none 渠道 test 返回 False", not ok)
 check("none 渠道 test 有说明", len(msg) > 0)
 
+# 新增推送渠道：启用判断 + 缺配置时不崩溃
+for _ch in ("serverchan", "pushplus", "bark", "wecom", "dingtalk", "feishu", "email", "telegram"):
+    _n = Notifier({"channel": _ch, "enabled": True})
+    check(f"{_ch} 渠道启用", _n.enabled)
+for _ch in ("wecom", "dingtalk", "feishu", "email"):
+    _n = Notifier({"channel": _ch, "enabled": True})
+    check(f"{_ch} 缺配置 send 返回 False 不崩溃", _n.send("测试标题", "测试内容") is False)
+
+# 钉钉加签 / 飞书签名算法
+import base64 as _b64
+import hashlib as _hashlib
+import hmac as _hmac
+from urllib.parse import quote_plus as _qplus
+
+_exp_dt = _b64.b64encode(
+    _hmac.new(b"secret", b"1700000000000\nsecret", _hashlib.sha256).digest()
+).decode()
+check("钉钉加签计算", Notifier._dingtalk_sign("secret", "1700000000000") == _qplus(_exp_dt))
+
+_exp_fs = _b64.b64encode(
+    _hmac.new(b"1700000000\nsecret", b"", _hashlib.sha256).digest()
+).decode()
+check("飞书签名计算", Notifier._feishu_sign("secret", "1700000000") == _exp_fs)
+
+# 推送走代理开关（默认关闭直连）
+check("通知默认不走代理", Notifier({"use_proxy": False}, proxy="http://127.0.0.1:7890")._proxies() is None)
+check("通知未配置开关不走代理", Notifier({}, proxy="http://127.0.0.1:7890")._proxies() is None)
+check("通知开启走代理", Notifier({"use_proxy": True}, proxy="http://127.0.0.1:7890")._proxies()
+      == {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"})
+check("通知开启但代理地址为空仍直连", Notifier({"use_proxy": True}, proxy="")._proxies() is None)
+
+import notifier as _notifier_mod
+class _FakeResp:
+    def raise_for_status(self):
+        pass
+_orig_get = _notifier_mod.requests.get
+_seen = {}
+def _fake_get(url, **kw):
+    _seen.update(kw)
+    return _FakeResp()
+try:
+    _notifier_mod.requests.get = _fake_get
+    _pn = Notifier({"channel": "bark", "enabled": True, "bark_url": "https://api.day.app/k",
+                    "use_proxy": True}, proxy="http://127.0.0.1:7890")
+    _ok = _pn.send("标题", "内容")
+    check("bark 发送透传 proxies", _ok and _seen.get("proxies")
+          == {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"},
+          f"got {_seen.get('proxies')}")
+    _seen.clear()
+    _pn2 = Notifier({"channel": "bark", "enabled": True, "bark_url": "https://api.day.app/k"},
+                    proxy="http://127.0.0.1:7890")
+    _ok2 = _pn2.send("标题", "内容")
+    check("bark 默认关闭时 proxies 为 None", _ok2 and _seen.get("proxies") is None,
+          f"got {_seen.get('proxies')}")
+finally:
+    _notifier_mod.requests.get = _orig_get
+
 
 # ================================================================ config.py 边界
 print("\n" + "=" * 60)
 print("config.py (edge cases)")
 print("=" * 60)
+
+check("DEFAULT_CONFIG notify.use_proxy 默认关闭", DEFAULT_CONFIG["notify"].get("use_proxy") is False)
 
 # _normalize_times 不会产生重复
 cfg = {"time": {"times": ["03:43", "3:43", "3:43", "03:43"]}}
@@ -355,6 +486,26 @@ cfg = {"time": {"times": ["23:00", "01:00", "12:00"]}}
 result = _normalize_times(cfg)
 check("时间排序", result["time"]["times"] == ["01:00", "12:00", "23:00"],
       f"got {result['time']['times']}")
+
+# 合约配置数字校验：非法输入重试，整数去尾零
+import builtins as _builtins
+from main import input_positive_number
+_orig_input = _builtins.input
+try:
+    _seq = iter(["abc", "0", "-5", "50.5"])
+    _builtins.input = lambda prompt="": next(_seq)
+    _v = input_positive_number("测试", default="1")
+    check("input_positive_number 非法重试后接受 50.5", _v == "50.5", f"got {_v}")
+    _seq = iter(["50.0"])
+    _builtins.input = lambda prompt="": next(_seq)
+    _v = input_positive_number("测试", default="1")
+    check("input_positive_number 50.0 规范化为 50", _v == "50", f"got {_v}")
+    _seq = iter([""])
+    _builtins.input = lambda prompt="": next(_seq)
+    _v = input_positive_number("测试", default="50")
+    check("input_positive_number 回车保留默认值", _v == "50", f"got {_v}")
+finally:
+    _builtins.input = _orig_input
 
 
 # ================================================================ 结果

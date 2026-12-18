@@ -22,7 +22,10 @@ def _app_dir():
 
 
 BASE_DIR = _app_dir()
-CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+# 实例数据目录：默认与程序同目录（单实例）；多开时由 --data-dir / 环境变量
+# DTZK_DATA_DIR 指定到独立目录，分别保存 config.json / stats.json / dtzk.log
+DATA_DIR = os.environ.get("DTZK_DATA_DIR") or BASE_DIR
+CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 
 DEFAULT_CONFIG = {
     "api": {
@@ -53,10 +56,21 @@ DEFAULT_CONFIG = {
     },
     "notify": {
         "enabled": True,              # 是否启用手机推送（channel=none 时自然无效）
-        "channel": "none",            # none / serverchan / pushplus / bark / telegram
+        "use_proxy": False,           # 推送是否走 runtime.proxy（False=直连，默认）
+        "channel": "none",            # none / serverchan / pushplus / bark / wecom / dingtalk / feishu / email / telegram
         "serverchan_key": "",         # Server酱 SendKey（sct.ftqq.com 注册）
         "pushplus_token": "",         # PushPlus token（pushplus.plus 注册）
         "bark_url": "",               # Bark 推送地址（如 https://api.day.app/你的设备key）
+        "wecom_webhook": "",          # 企业微信群机器人 Webhook 地址
+        "dingtalk_webhook": "",       # 钉钉群机器人 Webhook 地址
+        "dingtalk_secret": "",        # 钉钉加签 Secret（可选，不用加签留空）
+        "feishu_webhook": "",         # 飞书群机器人 Webhook 地址
+        "feishu_secret": "",          # 飞书签名校验 Secret（可选）
+        "smtp_host": "",              # SMTP 服务器，如 smtp.qq.com
+        "smtp_port": 465,             # SMTP 端口，465=SSL，587=STARTTLS
+        "smtp_user": "",              # 发件邮箱（同时作为 SMTP 用户名）
+        "smtp_password": "",          # SMTP 密码 / 邮箱授权码
+        "mail_to": "",                # 收件邮箱，多个用英文逗号分隔
         "telegram_bot_token": "",     # Telegram Bot Token
         "telegram_chat_id": "",       # Telegram Chat ID
     },
@@ -105,6 +119,7 @@ def load_config():
 
 def save_config(cfg):
     """把配置写回 config.json。"""
+    os.makedirs(DATA_DIR, exist_ok=True)
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
 

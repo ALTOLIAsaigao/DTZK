@@ -8,12 +8,30 @@ main.py —— OKX 定投做空脚本 · 命令行界面
   登录 -> 主菜单(执行策略/合约配置/时间配置/暂停配置/重新登陆)
 """
 import logging
+import math
 import os
 import sys
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 
-from config import BASE_DIR, load_config, save_config
+def _apply_data_dir_arg():
+    """多实例：支持 `--data-dir <目录>`，在导入 config 之前把数据目录写入环境变量。"""
+    args = sys.argv[1:]
+    data_dir = None
+    for i, a in enumerate(args):
+        if a == "--data-dir" and i + 1 < len(args):
+            data_dir = args[i + 1]
+            break
+        if a.startswith("--data-dir="):
+            data_dir = a.split("=", 1)[1]
+            break
+    if data_dir:
+        os.environ["DTZK_DATA_DIR"] = os.path.abspath(data_dir)
+
+
+_apply_data_dir_arg()
+
+from config import DATA_DIR, load_config, save_config
 from okx_bot import OKXClient
 from menu import select as menu_select
 
@@ -30,8 +48,9 @@ def setup_logging():
     console.setFormatter(fmt)
     root.addHandler(console)
 
-    log_path = os.path.join(BASE_DIR, "dtzk.log")
+    log_path = os.path.join(DATA_DIR, "dtzk.log")
     try:
+        os.makedirs(DATA_DIR, exist_ok=True)
         fh = RotatingFileHandler(log_path, maxBytes=1_000_000, backupCount=5, encoding="utf-8")
         fh.setFormatter(fmt)
         root.addHandler(fh)
@@ -92,6 +111,21 @@ def input_float(prompt, default=None, min_v=None, allow_empty=False, clear_char=
         except ValueError:
             extra = f"，或输入 {clear_char} 关闭" if clear_char else ""
             print(f"  请输入有效数字{extra}。")
+
+
+def input_positive_number(prompt, default=None):
+    """读一个大于 0 的数字，返回规范化后的字符串（保持 config 里数字字段为字符串）。"""
+    while True:
+        val = input_str(prompt, default=default)
+        try:
+            f = float(val)
+            if not math.isfinite(f) or f <= 0:
+                raise ValueError
+            if f.is_integer():
+                return str(int(f))
+            return str(f)
+        except (TypeError, ValueError):
+            print("  请输入大于 0 的数字（如 50），请重新输入。")
 
 
 def input_time(prompt, default=None):
@@ -168,7 +202,7 @@ def contract_config(cfg):
         [("逐仓", "isolated"), ("全仓", "cross")],
         default=c["mgn_mode"],
     )
-    leverage = input_str("请输入杠杆（默认为1x）", default=c.get("leverage", "1"))
+    leverage = input_positive_number("请输入杠杆（默认为1x）", default=str(c.get("leverage", "1")))
     # 4. 委托价格模式（同向价=post_only挂单，对手价=limit吃单）
     price_labels = {
         "same_1": "同向价1（卖一，post_only挂单，推荐）",
@@ -181,7 +215,7 @@ def contract_config(cfg):
         [(v, k) for k, v in price_labels.items()],
         default=c.get("price_mode", "same_1"),
     )
-    amount = input_str("请输入下单的数量（默认单位为USDT）", default=c["amount_usdt"])
+    amount = input_positive_number("请输入下单的数量（默认单位为USDT）", default=str(c["amount_usdt"]))
     side = menu_select(
         "请选择买入或者卖出:",
         [("卖出（开空，定投做空选这个）", "sell"), ("买入", "buy")],
@@ -307,14 +341,24 @@ def pause_config(cfg):
 
 # ---------------------------------------------------------------- 推送配置
 
-def \
-        push_config(cfg):
+def _ask_optional(prompt, current):
+    """读可选配置：回车=保持当前值/留空，输入 n 或 none=清除。"""
+    val = input_str(prompt, default=current or None, allow_empty=True)
+    if val is None:
+        return ""
+    if str(val).strip().lower() in ("n", "none"):
+        return ""
+    return val
+
+
+def push_config(cfg):
     """推送配置界面：选择渠道 -> 填凭证 -> 可发测试消息。"""
     from notifier import Notifier
     n = cfg["notify"]
     channel_names = {
         "none": "未开启", "serverchan": "Server酱(微信)", "pushplus": "PushPlus(微信)",
-        "bark": "Bark(iOS)", "telegram": "Telegram",
+        "bark": "Bark(iOS)", "wecom": "企业微信机器人", "dingtalk": "钉钉机器人",
+        "feishu": "飞书机器人", "email": "邮件SMTP", "telegram": "Telegram",
     }
     while True:
         current = channel_names.get(n.get("channel", "none"), n.get("channel"))
@@ -322,6 +366,10 @@ def \
             ("Server酱（免费推微信）", "serverchan"),
             ("PushPlus（免费推微信）", "pushplus"),
             ("Bark（iPhone）", "bark"),
+            ("企业微信机器人（群 Webhook）", "wecom"),
+            ("钉钉机器人（群 Webhook，支持加签）", "dingtalk"),
+            ("飞书机器人（群 Webhook，支持签名校验）", "feishu"),
+            ("邮件推送（SMTP）", "email"),
             ("Telegram", "telegram"),
             ("关闭推送", "off"),
             ("发送测试消息", "test"),
@@ -346,6 +394,57 @@ def \
             n.update({"channel": "bark", "bark_url": url, "enabled": True})
             save_config(cfg)
             print("  ✅ 已选择 Bark。")
+        elif choice == "wecom":
+            print("\n企业微信机器人：企业微信群 → 右上角 ... → 群机器人 → 添加机器人 → 复制 Webhook 地址")
+            print("地址形如 https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxx")
+            url = input_str("请输入企业微信 Webhook 地址", default=n.get("wecom_webhook") or None)
+            n.update({"channel": "wecom", "wecom_webhook": url, "enabled": True})
+            save_config(cfg)
+            print("  ✅ 已选择企业微信机器人。")
+        elif choice == "dingtalk":
+            print("\n钉钉机器人：钉钉群 → 群设置 → 机器人 → 添加自定义机器人 → 复制 Webhook 地址")
+            print("安全设置二选一：① 加签（把 Secret 填到下面） ② 自定义关键词填 OKX")
+            print("（脚本所有通知标题都带 OKX，用关键词 OKX 即可；推荐用加签）")
+            url = input_str("请输入钉钉 Webhook 地址", default=n.get("dingtalk_webhook") or None)
+            secret = _ask_optional("请输入加签 Secret（可选：回车跳过/保持，输入 n 清除）",
+                                   n.get("dingtalk_secret") or "")
+            n.update({"channel": "dingtalk", "dingtalk_webhook": url,
+                      "dingtalk_secret": secret, "enabled": True})
+            save_config(cfg)
+            print("  ✅ 已选择钉钉机器人。")
+        elif choice == "feishu":
+            print("\n飞书机器人：飞书群 → 设置 → 群机器人 → 添加机器人 → 自定义机器人 → 复制 Webhook 地址")
+            print("地址形如 https://open.feishu.cn/open-apis/bot/v2/hook/xxxx")
+            print("安全设置如开启了「签名校验」，把 Secret 填到下面；没开直接回车跳过")
+            url = input_str("请输入飞书 Webhook 地址", default=n.get("feishu_webhook") or None)
+            secret = _ask_optional("请输入签名校验 Secret（可选：回车跳过/保持，输入 n 清除）",
+                                   n.get("feishu_secret") or "")
+            n.update({"channel": "feishu", "feishu_webhook": url,
+                      "feishu_secret": secret, "enabled": True})
+            save_config(cfg)
+            print("  ✅ 已选择飞书机器人。")
+        elif choice == "email":
+            print("\n邮件推送（SMTP）：")
+            print("  QQ邮箱：网页版 设置 → 账户 → 开启 POP3/SMTP 服务 → 生成授权码")
+            print("  163邮箱：设置 → POP3/SMTP/IMAP → 开启 SMTP 服务 → 获取授权码")
+            print("  密码填「授权码」不是邮箱登录密码；端口一般 465（SSL）或 587（STARTTLS）")
+            host = input_str("请输入 SMTP 服务器（如 smtp.qq.com）", default=n.get("smtp_host") or None)
+            port_raw = input_str("请输入 SMTP 端口", default=str(n.get("smtp_port") or 465))
+            try:
+                port = int(port_raw)
+                if not (1 <= port <= 65535):
+                    raise ValueError
+            except (TypeError, ValueError):
+                port = 465
+            user = input_str("请输入发件邮箱（SMTP 用户名）", default=n.get("smtp_user") or None)
+            pwd = input_str("请输入 SMTP 密码 / 授权码", default=n.get("smtp_password") or None)
+            to_addr = input_str("请输入收件邮箱（可填自己邮箱，多个用英文逗号分隔）",
+                                default=n.get("mail_to") or None)
+            n.update({"channel": "email", "smtp_host": host, "smtp_port": port,
+                      "smtp_user": user, "smtp_password": pwd, "mail_to": to_addr,
+                      "enabled": True})
+            save_config(cfg)
+            print("  ✅ 已选择邮件推送。")
         elif choice == "telegram":
             print("\nTelegram：找 @BotFather 创建 Bot 拿 token；再向 @userinfobot 发送任意消息拿 chat_id")
             token = input_str("请输入 Telegram Bot Token", default=n.get("telegram_bot_token") or None)
@@ -359,7 +458,7 @@ def \
             save_config(cfg)
             print("  ✅ 已关闭推送。")
         elif choice == "test":
-            ok, msg = Notifier(n).test()
+            ok, msg = Notifier(n, proxy=cfg["runtime"].get("proxy", "")).test()
             print(f"  {'✅' if ok else '❌'} {msg}")
         else:
             return
@@ -456,6 +555,7 @@ def system_config(cfg):
         current_retry_interval = r.get("retry_interval_sec", 1)
         current_fill_wait = r.get("fill_wait_sec", 300)
         current_proxy = r.get("proxy") or ""
+        current_notify_proxy = bool(cfg.get("notify", {}).get("use_proxy", False))
         choice = menu_select("系统设置", [
             (f"安全边际检测间隔（当前: {current_monitor}s）", "monitor"),
             (f"主循环轮询间隔（当前: {current_loop}s）", "loop"),
@@ -463,6 +563,7 @@ def system_config(cfg):
             (f"同向价挂单被拒重试次数（当前: {current_retry_max}次）", "retry_max"),
             (f"同向价挂单被拒重试间隔（当前: {current_retry_interval}s）", "retry_interval"),
             (f"代理地址（当前: {current_proxy or '未设置'}）", "proxy"),
+            (f"推送走代理（当前: {'开启' if current_notify_proxy else '关闭'}）", "notify_proxy"),
             ("返回主菜单", "back"),
         ], default="back")
 
@@ -509,7 +610,7 @@ def system_config(cfg):
             print("重要：脚本是单线程串行执行，等待期间不会检测下一个定投时间点。")
             print("实际最大阻塞时间 ≈ 同向价被拒重试次数 × 重试间隔 + 等待超时，")
             print("两个定投时间点的间距应大于这个值，否则后面的时间点会被跳过。")
-            print("比如设了 10:00 和 10:01，重试5次×1s+等待60s=65s，就会错过 10:01。")
+            print("比如设了 10:00 和 10:05，重试5次×1s+等待300s=305s，就会错过 10:05。")
             print("推荐 300 秒——给限价单足够的时间等对手盘来吃。")
             print("-" * 56)
             val = input_str("请输入等待超时（秒）", default=str(current_fill_wait))
@@ -567,26 +668,61 @@ def system_config(cfg):
             r["proxy"] = val
             save_config(cfg)
             print(f"  ✅ 代理地址 = {val or '已关闭（直连/系统代理）'}")
+        elif choice == "notify_proxy":
+            print("\n" + "-" * 56)
+            print("推送走代理")
+            print("-" * 56)
+            print("手机推送（Bark / Telegram / Server酱 / 企业微信 / 钉钉 / 飞书等）")
+            print("默认是直连发送，不用代理。")
+            print("  · Bark：直连一般也能收到，保持关闭即可。")
+            print("  · Telegram：国内服务器直连可能失败，需要开启。")
+            print("开启后推送会使用上面的「代理地址」；代理地址为空时仍按直连。")
+            print("邮件推送（SMTP）不走代理。")
+            print("海外服务器无需开启。")
+            print("-" * 56)
+            val = menu_select("请选择推送是否走代理", [
+                ("关闭（直连，默认）", "no"),
+                ("开启（走上面的代理地址）", "yes"),
+            ], default="yes" if current_notify_proxy else "no")
+            cfg.setdefault("notify", {})["use_proxy"] = (val == "yes")
+            save_config(cfg)
+            print(f"  ✅ 推送走代理 = {'开启' if val == 'yes' else '关闭'}")
         else:
             return
 
 
 # ---------------------------------------------------------------- 主菜单
 
-def main_menu(cfg, client):
+def main_menu(cfg, client, allow_run=True):
     while True:
         status = "（已登录）" if client else "（未登录）"
-        choice = menu_select("主菜单" + status, [
-            ("执行策略", "run"),
-            ("合约配置", "contract"),
-            ("时间配置", "time"),
-            ("暂停配置", "pause"),
-            ("推送配置", "notify"),
-            ("系统设置", "system"),
-            ("定投统计", "stats"),
-            ("重新登陆", "login"),
-            ("退出", "exit"),
-        ], default="run")
+        if allow_run:
+            options = [
+                ("执行策略", "run"),
+                ("合约配置", "contract"),
+                ("时间配置", "time"),
+                ("暂停配置", "pause"),
+                ("推送配置", "notify"),
+                ("系统设置", "system"),
+                ("定投统计", "stats"),
+                ("重新登陆", "login"),
+                ("退出", "exit"),
+            ]
+            default = "run"
+        else:
+            # 配置模式（--edit）：只改配置，不在这里执行策略（后台服务会跑）
+            options = [
+                ("合约配置", "contract"),
+                ("时间配置", "time"),
+                ("暂停配置", "pause"),
+                ("推送配置", "notify"),
+                ("系统设置", "system"),
+                ("定投统计", "stats"),
+                ("重新登陆", "login"),
+                ("退出", "exit"),
+            ]
+            default = "exit"
+        choice = menu_select("主菜单" + status, options, default=default)
         if choice == "run":
             client = run_strategy(cfg, client)
         elif choice == "contract":
@@ -641,7 +777,7 @@ LOGO = r"""
   ██║  ██║   ██║    ███╔╝  ██╔═██╗
   ██████╔╝   ██║   ███████╗██║  ██╗
   ╚═════╝    ╚═╝   ╚══════╝╚═╝  ╚═╝
-    定投做空 · Dollar-Cost Averaging Short  v1.3
+    定投做空 · Dollar-Cost Averaging Short  v1.4
 
     作者：梦中分解与AI助手dsv4
     此脚本完全免费，旨在帮助喜欢做模式外的家人们管住手降低赌性
@@ -659,6 +795,18 @@ def main():
     # 无头模式：python main.py --run
     if "--run" in sys.argv:
         run_headless(cfg)
+        return
+
+    # 配置模式：python main.py --edit（只改配置，不执行策略，供服务器一键部署/管理工具调用）
+    if "--edit" in sys.argv:
+        print("\n【配置模式】依次完成：合约配置 → 时间配置 → 暂停配置 → 推送配置，")
+        print("完成后选择「退出」保存。后台服务会自动按新配置运行。\n")
+        if cfg["api"].get("api_key"):
+            print(f"检测到已保存的登录信息（环境: {'模拟盘' if cfg['api']['flag'] == '1' else '实盘'}）。")
+            client = build_client(cfg)
+        else:
+            client = login(cfg)
+        main_menu(cfg, client, allow_run=False)
         return
 
     client = None
@@ -686,13 +834,17 @@ if __name__ == "__main__":
         sys.exit(0)
     except Exception as e:
         print(f"\n程序异常退出: {e}")
+        try:
+            logger.exception("程序异常退出")
+        except Exception:
+            pass
         _safe_msg = str(e).encode("ascii", errors="replace").decode("ascii")
         try:
             from notifier import Notifier
             _cfg = load_config()
-            n = Notifier(_cfg.get("notify", {}))
+            n = Notifier(_cfg.get("notify", {}), proxy=_cfg.get("runtime", {}).get("proxy", ""))
             if n.enabled:
-                n.send("dtzk 异常退出", f"脚本因异常崩溃退出：\n{_safe_msg}")
+                n.send("OKX 脚本异常退出", f"dtzk 脚本因异常崩溃退出：\n{_safe_msg}")
         except Exception:
             pass
         sys.exit(1)
