@@ -36,7 +36,9 @@ function Find-Git {
 function Get-Instances {
     $result = @()
     $primaryCfg = Join-Path $InstallDir 'config.json'
-    if (Test-Path $primaryCfg) {
+    # 首次一键部署后 C:\dtzk 可能还没有 config.json，此时也要列出主实例，
+    # 用户才能通过「配置 / 修改某个实例」完成首次配置。
+    if ((Test-Path $primaryCfg) -or (Test-Path (Join-Path $InstallDir 'main.py'))) {
         $result += [pscustomobject]@{
             Name     = 'main'
             DataDir  = $InstallDir
@@ -151,6 +153,12 @@ function Start-Instance($inst, [switch]$Quiet) {
         Write-Host "  未找到 $VenvPy，请先重新运行一键部署命令。" -ForegroundColor Red
         return
     }
+    if (-not (Test-ConfigCompleteAt (Join-Path $inst.DataDir 'config.json'))) {
+        if (-not $Quiet) {
+            Write-Host "  [$($inst.Name)] 尚未完成配置（需要 API Key、开始/结束日期、至少一个定投时间点），请先选「1」完成配置。" -ForegroundColor Yellow
+        }
+        return
+    }
     if (Test-InstanceRunning $inst) {
         if (-not $Quiet) { Write-Host "  [$($inst.Name)] 已经在运行中。" -ForegroundColor Green }
         return
@@ -251,12 +259,23 @@ function Edit-Config {
     } finally {
         Pop-Location
     }
-    Apply-SystemProxyIfMissing (Join-Path $inst.DataDir 'config.json')
+    $cfgPath = Join-Path $inst.DataDir 'config.json'
+    if (-not (Test-ConfigCompleteAt $cfgPath)) {
+        Write-Host ""
+        Write-Host "  [$($inst.Name)] 配置还不完整（需要 API Key、开始/结束日期、至少一个定投时间点），未启动后台服务。" -ForegroundColor Yellow
+        Write-Host "  之后在管理工具里再选「1」继续配置即可。" -ForegroundColor Yellow
+        if ($wasRunning) {
+            $ans = Read-Host "  是否用原有配置重新启动 [$($inst.Name)]？(回车=启动 / 输入 n 不启动)"
+            if ($ans -notmatch '^[nN]') { Start-Instance $inst }
+        }
+        return
+    }
+    Apply-SystemProxyIfMissing $cfgPath
     if ($wasRunning) {
         Write-Host "  配置已保存，正在重启 [$($inst.Name)]…" -ForegroundColor Cyan
         Start-Instance $inst
     } else {
-        $ans = Read-Host "  [$($inst.Name)] 当前未运行，是否现在启动？(回车=启动 / 输入 n 不启动)"
+        $ans = Read-Host "  [$($inst.Name)] 配置已保存，是否现在启动并安装开机自启？(回车=启动 / 输入 n 不启动)"
         if ($ans -notmatch '^[nN]') { Start-Instance $inst }
     }
 }
@@ -410,12 +429,16 @@ function Reinstall-AllTasks {
     $insts = @(Get-Instances)
     if ($insts.Count -eq 0) { Write-Host "  没有可用实例。" -ForegroundColor Yellow; return }
     foreach ($inst in $insts) {
+        if (-not (Test-ConfigCompleteAt (Join-Path $inst.DataDir 'config.json'))) {
+            Write-Host "  [$($inst.Name)] 尚未完成配置，跳过（先选「1」完成配置）。" -ForegroundColor Yellow
+            continue
+        }
         if (Test-InstanceRunning $inst) { Stop-Instance $inst -Quiet }
         Register-InstanceTask $inst
         Write-Host "  [$($inst.Name)] 已重新注册任务 $($inst.TaskName)" -ForegroundColor Green
         Start-Instance $inst -Quiet
     }
-    Write-Host "  全部 $($insts.Count) 个实例的自启任务已重装并启动。" -ForegroundColor Green
+    Write-Host "  已配置实例的自启任务已重装并启动。" -ForegroundColor Green
 }
 
 # ---------------------------------------------------------------- 主循环
@@ -426,7 +449,7 @@ $menu = @"
    DTZK 定投脚本 · 管理工具（支持多合约多开）
    安装目录：$InstallDir
 ============================================================
-   1. 修改某个实例的配置（合约/时间/暂停/推送）
+   1. 配置 / 修改某个实例（首次使用选这个）
    2. 查看全部实例运行状态
    3. 查看某个实例最近日志
    4. 新增合约实例（多开）

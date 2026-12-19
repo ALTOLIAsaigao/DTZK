@@ -3,14 +3,15 @@
 # 用法（在服务器的 PowerShell 或 CMD 中执行一行）：
 #   powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=3072; iex([Text.Encoding]::UTF8.GetString((New-Object Net.WebClient).DownloadData('https://raw.githubusercontent.com/ALTOLIAsaigao/DTZK/main/deploy/install.ps1')))"
 #
-# 脚本会完成：
+# 脚本会完成（全程无需输入，不会中途弹出配置菜单）：
 #   1. 安装 Git（没有的话）
 #   2. 安装 Python 3.12（没有的话）
 #   3. 把 DTZK 开源脚本拉到 C:\dtzk
 #   4. 创建虚拟环境并安装依赖（清华源 → 阿里源 → 官方源自动重试）
-#   5. 首次运行时打开配置菜单
-#   6. 注册 Windows 计划任务实现开机自启 + 崩溃自动重启
-#   7. 在公共桌面创建「DTZK管理工具」快捷方式
+#   5. 检测 OKX 连通性（只做提示，不影响安装继续）
+#   6. 在公共桌面创建「DTZK管理工具」快捷方式；检测到已有完整配置时注册并启动开机自启计划任务
+# 安装完成后双击桌面「DTZK管理工具」→「1. 配置 / 修改某个实例」完成配置，
+# 保存退出后管理工具会自动注册开机自启计划任务并启动后台服务。
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -145,6 +146,19 @@ function Get-ConfiguredProxy {
     try {
         $j = Get-Content -Path $path -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($j.runtime -and $j.runtime.proxy) { return [string]$j.runtime.proxy }
+    } catch {}
+    return ''
+}
+
+function Get-SystemProxy {
+    # 未配置 runtime.proxy 时，尝试读取当前用户的 Windows 系统代理（如本机 Clash/mihomo）
+    try {
+        $sys = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+        if ($sys -and $sys.ProxyEnable -eq 1 -and $sys.ProxyServer) {
+            $proxy = [string]$sys.ProxyServer
+            if ($proxy -notmatch '^https?://') { $proxy = 'http://' + $proxy }
+            return $proxy
+        }
     } catch {}
     return ''
 }
@@ -309,83 +323,68 @@ function Main {
     if ($LASTEXITCODE -ne 0) { throw '依赖校验失败，请重新运行一键部署命令。' }
     Write-Ok '依赖安装完成'
 
-    # ------------------------------------------------------------ 5. 配置
-    Write-Step 5 '配置策略'
+    # ------------------------------------------------------------ 5. 环境检测
+    Write-Step 5 '检测 OKX 连通性'
     $cfgProxy = Get-ConfiguredProxy
+    if (-not $cfgProxy) { $cfgProxy = Get-SystemProxy }
     if (Test-OkxReachable $cfgProxy) {
         Write-Ok 'OKX 连接检测通过'
     } else {
         Write-Host ""
-        Write-Host "  [注意] 当前服务器无法连接 OKX（www.okx.com 访问失败）！" -ForegroundColor Yellow
-        Write-Host "  最常见原因：买成了国内地域服务器，大陆网络直连不了 OKX。" -ForegroundColor Yellow
-        Write-Host "  一键部署本身已经装好，但接下来配置 API 前需要先准备代理：" -ForegroundColor Yellow
+        Write-Host "  [注意] 当前网络无法连接 OKX（www.okx.com 访问失败）！" -ForegroundColor Yellow
+        Write-Host "  最常见原因：服务器买成了国内地域，大陆网络直连不了 OKX。" -ForegroundColor Yellow
+        Write-Host "  安装会继续完成，但之后用管理工具配置 API 前需要先准备代理：" -ForegroundColor Yellow
         Write-Host "    1. 按你自己的代理平台教程，在服务器上装好代理客户端（mihomo / Clash / v2rayN 等）"
         Write-Host "    2. 开启本地 HTTP 混合端口（例如 127.0.0.1:7890），设置开机自启/后台常驻"
-        Write-Host "    3. 在配置菜单选「系统设置 → 代理地址」填 http://127.0.0.1:7890，再返回选「重新登陆」"
-        Write-Host "  不想折腾代理的话，建议换境外地域服务器（免代理，一行命令全自动）。" -ForegroundColor Yellow
+        Write-Host "    3. 双击桌面「DTZK管理工具」→ 选「1」→ 配置菜单里选「系统设置 → 代理地址」填 http://127.0.0.1:7890，再返回选「重新登陆」"
+        Write-Host "  不想折腾代理的话，建议换境外地域服务器（免代理）。" -ForegroundColor Yellow
         Write-Host ""
     }
-    if (-not (Test-ConfigComplete)) {
-        Write-Host ""
-        Write-Host "==================== 首次配置说明 ====================" -ForegroundColor Cyan
-        Write-Host "接下来会打开配置菜单，请按顺序完成："
-        Write-Host "  1. 填写 OKX API 信息（建议先用模拟盘：API 选模拟盘、环境选模拟盘）"
-        Write-Host "  2. 合约配置（合约名 / 逐仓或全仓 / 杠杆 / 价格模式 / 数量 / 方向）"
-        Write-Host "  3. 时间配置（开始结束日期 + 每天定投时间点）"
-        Write-Host "  4. 暂停配置（强平线 / 目标价 / 安全边际，不需要的输入 n 关闭）"
-        Write-Host "  5. 推送配置（可先跳过，之后再配）"
-        Write-Host "  6. 全部配好后选择「退出」，脚本会自动安装并启动后台服务"
-        Write-Host "======================================================" -ForegroundColor Cyan
-        Read-Host "准备好后按回车开始配置" | Out-Null
 
-        $env:PYTHONIOENCODING = 'utf-8'
-        $env:PYTHONUTF8 = '1'
-        for ($round = 1; $round -le 5; $round++) {
-            Push-Location $InstallDir
-            try { & $VenvPy main.py --edit } finally { Pop-Location }
-            if (Test-ConfigComplete) { break }
-            Write-Host ""
-            Write-Warn2 '配置还不完整：需要 API Key、开始/结束日期、至少一个定投时间点。'
-            $ans = Read-Host '重新进入配置菜单？(回车=重新配置 / 输入 n 取消安装)'
-            if ($ans -match '^[nN]') {
-                $script:InstallResult = 'cancelled'
-                return
-            }
-        }
-        if (-not (Test-ConfigComplete)) {
-            throw '配置仍未完成，请重新运行一键部署命令。'
-        }
-        Write-Ok '配置已保存'
-    } else {
-        Write-Ok '检测到已有完整配置，跳过配置步骤'
-    }
-
-    # ------------------------------------------------------------ 6. 后台服务
-    Write-Step 6 '安装开机自启后台服务并启动'
-    Register-DtzkTask
-    Write-Ok "计划任务已注册: $TaskName（开机自启，崩溃 1 分钟后自动重启）"
-
-    Start-ScheduledTask -TaskName $TaskName
-    Start-Sleep -Seconds 4
-
-    $proc = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-        $_.Name -eq 'python.exe' -and $_.CommandLine -and
-        $_.CommandLine -like "*$VenvPy*main.py*"
-    }
+    # ------------------------------------------------------------ 6. 快捷方式 + 后台服务
+    Write-Step 6 '创建桌面快捷方式并安装开机自启后台服务'
     $lnk = New-DesktopShortcut
     Write-Ok "桌面快捷方式已创建: $lnk"
 
+    $configOk = Test-ConfigComplete
+    $proc = $null
+    if ($configOk) {
+        Register-DtzkTask
+        Write-Ok "计划任务已注册: $TaskName（开机自启，崩溃 1 分钟后自动重启）"
+
+        Start-ScheduledTask -TaskName $TaskName
+        Start-Sleep -Seconds 4
+
+        $proc = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -eq 'python.exe' -and $_.CommandLine -and
+            $_.CommandLine -like "*$VenvPy*main.py*"
+        }
+    } else {
+        Write-Warn2 '尚未完成策略配置，计划任务会在你配好配置后自动注册并启动'
+    }
+
     Write-Host ""
     Write-Host "============================================================" -ForegroundColor Green
-    if ($proc) {
+    if (-not $configOk) {
+        Write-Host "   DTZK 一键部署完成！" -ForegroundColor Green
+        Write-Host "============================================================" -ForegroundColor Green
+        Write-Host "  下一步：双击桌面「DTZK管理工具」→ 选「1. 配置 / 修改某个实例」"
+        Write-Host "  按菜单填好 OKX API、合约、时间等配置后选「退出」，"
+        Write-Host "  管理工具会自动注册开机自启计划任务并启动后台服务。"
+    } elseif ($proc) {
         Write-Host "   DTZK 一键部署完成，后台服务正在运行！" -ForegroundColor Green
+        Write-Host "============================================================" -ForegroundColor Green
     } else {
         Write-Host "   部署完成，但后台服务暂未检测到运行中的进程" -ForegroundColor Yellow
         Write-Host "   请双击桌面「DTZK管理工具」查看状态和日志" -ForegroundColor Yellow
+        Write-Host "============================================================" -ForegroundColor Yellow
     }
-    Write-Host "============================================================" -ForegroundColor Green
     Write-Host "  安装目录  : $InstallDir"
-    Write-Host "  后台服务  : Windows 计划任务 $TaskName（开机自启）"
+    if ($configOk) {
+        Write-Host "  后台服务  : Windows 计划任务 $TaskName（开机自启）"
+    } else {
+        Write-Host "  后台服务  : 配置完成后自动注册计划任务 $TaskName（开机自启）"
+    }
     Write-Host "  管理工具  : 双击桌面「DTZK管理工具」"
     Write-Host "  日志文件  : $InstallDir\dtzk.log"
     Write-Host ""
@@ -396,17 +395,10 @@ function Main {
     }
 }
 
-$script:InstallResult = 'ok'
 $global:DTZK_INSTALL_RESULT = 'running'
 try {
     Main
-    if ($script:InstallResult -eq 'cancelled') {
-        $global:DTZK_INSTALL_RESULT = 'cancelled'
-        Write-Host ""
-        Write-Host "已取消：配置尚未完成，后台服务未安装。之后重新运行一键命令即可继续。" -ForegroundColor Yellow
-    } else {
-        $global:DTZK_INSTALL_RESULT = 'ok'
-    }
+    $global:DTZK_INSTALL_RESULT = 'ok'
 } catch {
     $global:DTZK_INSTALL_RESULT = 'failed'
     Write-Host ""

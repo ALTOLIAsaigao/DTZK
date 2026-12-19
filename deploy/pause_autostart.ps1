@@ -89,7 +89,7 @@ if ($Restore) {
             Write-Host "  [注意] 暂时没检测到后台进程，可打开桌面「DTZK管理工具」查看状态" -ForegroundColor Yellow
         }
     } else {
-        Write-Host "  [注意] 没有找到 DTZK 计划任务，请重新运行一键部署脚本注册。" -ForegroundColor Yellow
+        Write-Host "  [注意] 没有找到 DTZK 计划任务，请打开桌面「DTZK管理工具」完成配置并启动，或重新运行一键部署脚本。" -ForegroundColor Yellow
     }
     Write-Host ""
     Write-Host "  恢复完成。" -ForegroundColor Green

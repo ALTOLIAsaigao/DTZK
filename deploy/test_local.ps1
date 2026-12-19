@@ -9,7 +9,7 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File D:\pycharm\dtzk\pythonProject1\deploy\test_local.ps1
 #
 # 可选参数：
-#   -FreshConfig  不复制本地 config.json，模拟全新用户走一遍首次配置菜单
+#   -FreshConfig  不复制本地 config.json，模拟全新用户：安装全自动跑完，之后用桌面管理工具配置
 #
 # 测完暂停开机自启（不删任何文件，可恢复）：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File C:\dtzk\deploy\pause_autostart.ps1
@@ -91,7 +91,7 @@ if ($FreshConfig) {
         Write-Host "  [FreshConfig] 已把旧配置改名备份到 $bak（没有删除）" -ForegroundColor Yellow
     }
     # 生成一份空白配置（从 config.example.json 来，清空 API 凭证）并写入本地代理，
-    # 这样安装时会进入首次登录/配置菜单，配好后 SYSTEM 服务也能连上 OKX。
+    # 这样安装时会识别为「尚未配置」（不注册后台任务），配好后 SYSTEM 服务也能连上 OKX。
     $cfg = Get-Content -Path (Join-Path $projectDir 'config.example.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $cfg.api.api_key = ''
     $cfg.api.secret_key = ''
@@ -112,11 +112,11 @@ if ($FreshConfig) {
     }
     $json = $cfg | ConvertTo-Json -Depth 20
     [IO.File]::WriteAllText($targetCfg, $json, (New-Object Text.UTF8Encoding($false)))
-    Write-Host "  [FreshConfig] 安装时会进入首次登录与配置菜单" -ForegroundColor Yellow
+    Write-Host "  [FreshConfig] 安装完成后请双击桌面「DTZK管理工具」→ 选 1 完成配置并启动" -ForegroundColor Yellow
 } else {
     $localCfg = Join-Path $projectDir 'config.json'
     if (-not (Test-Path $localCfg)) {
-        Write-Host "  [注意] 工作区没有 config.json，安装时会进入首次配置菜单" -ForegroundColor Yellow
+        Write-Host "  [注意] 工作区没有 config.json，安装完成后需用桌面「DTZK管理工具」完成配置" -ForegroundColor Yellow
     } else {
         if (-not (Test-Path $InstallDir)) { New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null }
         $targetCfg = Join-Path $InstallDir 'config.json'
@@ -158,11 +158,7 @@ $installResult = $global:DTZK_INSTALL_RESULT
 Remove-Variable DTZK_INSTALL_RESULT -Scope Global -ErrorAction SilentlyContinue
 if ($installResult -ne 'ok') {
     Write-Host ""
-    if ($installResult -eq 'cancelled') {
-        Write-Host "  已取消：配置尚未完成，后台服务未安装。" -ForegroundColor Yellow
-    } else {
-        Write-Host "  部署没有成功，请查看上面的报错信息。" -ForegroundColor Red
-    }
+    Write-Host "  部署没有成功，请查看上面的报错信息。" -ForegroundColor Red
     Write-Host "  说明：没有删除你的项目文件夹，也没有删除 C:\dtzk 里的已有文件。"
     Write-Host "  修复后重新运行本脚本即可。"
     return
